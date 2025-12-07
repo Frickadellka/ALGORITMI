@@ -35,4 +35,4 @@
 # Запуск приложения
 1. В раздельных(!) терминалах запустить:
     1.1 py server/main.py 
-    1.2 py client/client.py
+    1.2 cd client && npm run dev

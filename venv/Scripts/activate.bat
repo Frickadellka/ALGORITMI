@@ -8,7 +8,7 @@ if defined _OLD_CODEPAGE (
     "%SystemRoot%\System32\chcp.com" 65001 > nul
 )
 
-set VIRTUAL_ENV=D:\project ynik\scharr-operator\venv
+set VIRTUAL_ENV=C:\Users\DINAZAVR\Documents\МАИ\project2.0\ALGORITMI\venv
 
 if not defined PROMPT set PROMPT=$P$G
 

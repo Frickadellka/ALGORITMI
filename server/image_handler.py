@@ -106,7 +106,6 @@ def detect_edges_opencv_scharr(image_path: str) -> Tuple[Image.Image, int, int]:
         
         scharr_result = cv2.addWeighted(abs_grad_x, 0.5, abs_grad_y, 0.5, 0)
         
-        # Порог в OpenCV оставим фиксированным (можно параметризовать отдельно)
         _, binary_result = cv2.threshold(scharr_result, 50, 255, cv2.THRESH_BINARY)
         
         edges_count = cv2.countNonZero(binary_result)

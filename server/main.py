@@ -1,24 +1,26 @@
-from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException
+from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException, Depends
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
 
 import uuid
 import os
-import sqlite3
-from datetime import datetime
+import datetime
+from typing import List
 
 from image_handler import (
     detect_edges_custom_scharr, 
     detect_edges_opencv_scharr,  
     calculate_metrics
 )
+from database import SessionLocal, Task, ProcessingResult, AccuracyMetrics, create_tables
 
 app = FastAPI(title="Edge Detection API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # ⚠️ Только для разработки!
+    allow_origins=["*"], 
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -30,70 +32,41 @@ os.makedirs("results", exist_ok=True)
 app.mount("/static/uploads", StaticFiles(directory="uploads"), name="static_uploads")
 app.mount("/static/results", StaticFiles(directory="results"), name="static_results")
 
-def init_db():
-    conn = sqlite3.connect('edge_detection.db')
-    cursor = conn.cursor()
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS tasks (
-            task_id TEXT PRIMARY KEY,
-            original_image_path TEXT,
-            threshold INTEGER DEFAULT 70,
-            status TEXT,
-            created_at TEXT
-        )
-    ''')
+# Инициализация БД при запуске
+@app.on_event("startup")
+def startup_event():
+    create_tables()
 
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS processing_results (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT,
-            algorithm_type TEXT,
-            processed_image_path TEXT,
-            processing_time_ms INTEGER,
-            edges_detected_count INTEGER
-        )
-    ''')
-
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS accuracy_metrics (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT,
-            precision REAL,
-            recall REAL,
-            f1_score REAL,
-            accuracy REAL
-        )
-    ''')
-    
-    conn.commit()
-    conn.close()
-
-init_db()
-
-def get_db_connection():
-    return sqlite3.connect('edge_detection.db')
+# Получить сессии БД
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
 def process_image_task(task_id: str):
-    conn = get_db_connection()
+    db = SessionLocal()
     
     try:
-        conn.execute("UPDATE tasks SET status = 'processing' WHERE task_id = ?", (task_id,))
-        conn.commit()
-        
-        cursor = conn.execute("SELECT original_image_path, threshold FROM tasks WHERE task_id = ?", (task_id,))
-        row = cursor.fetchone()
-        if not row:
+        # Обновить статус задачи
+        task = db.query(Task).filter(Task.task_id == task_id).first()
+        if not task:
             raise ValueError("Task not found")
-        original_filename, threshold = row
         
-        original_path = f"uploads/{original_filename}"
+        task.status = "processing"
+        db.commit()
+        
+        original_path = f"uploads/{task.original_image_path}"
         
         if not os.path.exists(original_path):
             raise FileNotFoundError(f"Файл не найден: {original_path}")
         
         # Кастомный алгоритм с порогом
-        custom_result, custom_time, custom_edges = detect_edges_custom_scharr(original_path, threshold=threshold)
+        custom_result, custom_time, custom_edges = detect_edges_custom_scharr(
+            original_path, 
+            threshold=task.threshold
+        )
         custom_filename = f"{task_id}_custom.jpg"
         custom_path = f"results/{custom_filename}"
         custom_result.save(custom_path, "JPEG", quality=95)
@@ -108,41 +81,60 @@ def process_image_task(task_id: str):
         metrics = calculate_metrics(custom_result, opencv_result)
         
         # Сохранение результатов
-        conn.execute('''
-            INSERT INTO processing_results (task_id, algorithm_type, processed_image_path, processing_time_ms, edges_detected_count)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (task_id, "custom", custom_filename, custom_time, custom_edges))
+        custom_result_record = ProcessingResult(
+            task_id=task_id,
+            algorithm_type="custom",
+            processed_image_path=custom_filename,
+            processing_time_ms=custom_time,
+            edges_detected_count=custom_edges
+        )
         
-        conn.execute('''
-            INSERT INTO processing_results (task_id, algorithm_type, processed_image_path, processing_time_ms, edges_detected_count)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (task_id, "opencv", opencv_filename, opencv_time, opencv_edges))
+        opencv_result_record = ProcessingResult(
+            task_id=task_id,
+            algorithm_type="opencv",
+            processed_image_path=opencv_filename,
+            processing_time_ms=opencv_time,
+            edges_detected_count=opencv_edges
+        )
         
-        conn.execute('''
-            INSERT INTO accuracy_metrics (task_id, precision, recall, f1_score, accuracy)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (task_id, metrics["precision"], metrics["recall"], metrics["f1_score"], metrics["accuracy"]))
+        metrics_record = AccuracyMetrics(
+            task_id=task_id,
+            precision=metrics["precision"],
+            recall=metrics["recall"],
+            f1_score=metrics["f1_score"],
+            accuracy=metrics["accuracy"]
+        )
         
-        conn.execute("UPDATE tasks SET status = 'completed' WHERE task_id = ?", (task_id,))
-        conn.commit()
+        db.add(custom_result_record)
+        db.add(opencv_result_record)
+        db.add(metrics_record)
         
-        print(f"Задача {task_id} успешно обработана с порогом {threshold}")
+        # Обновить статус задачи
+        task.status = "completed"
+        db.commit()
+        
+        print(f"Задача {task_id} успешно обработана с порогом {task.threshold}")
         print(f"Метрики: Precision={metrics['precision']:.3f}, Recall={metrics['recall']:.3f}, F1={metrics['f1_score']:.3f}")
         
     except Exception as e:
         print(f"Ошибка в задаче {task_id}: {str(e)}")
-        conn.execute("UPDATE tasks SET status = 'error' WHERE task_id = ?", (task_id,))
-        conn.commit()
+        if task:
+            task.status = "error"
+            db.commit()
     finally:
-        conn.close()
+        db.close()
 
 @app.post("/upload")
-async def upload_image(file: UploadFile = File(...), threshold: int = 70):
+async def upload_image(
+    file: UploadFile = File(...), 
+    threshold: int = 70,
+    db: Session = Depends(get_db)
+):
     if not file.content_type.startswith('image/'):
         raise HTTPException(400, "Файл должен быть изображением")
     
     # Ограничение диапазона
-    threshold = max(10, min(255, threshold))
+    threshold = max(1, min(255, threshold))
 
     task_id = str(uuid.uuid4())
     file_extension = os.path.splitext(file.filename)[1] or '.jpg'
@@ -153,85 +145,77 @@ async def upload_image(file: UploadFile = File(...), threshold: int = 70):
         content = await file.read()
         buffer.write(content)
     
-    conn = get_db_connection()
-    conn.execute('''
-        INSERT INTO tasks (task_id, original_image_path, threshold, status, created_at)
-        VALUES (?, ?, ?, ?, ?)
-    ''', (task_id, filename, threshold, "uploaded", datetime.now().isoformat()))
-    conn.commit()
-    conn.close()
+    # Создание записи задачи
+    task = Task(
+        task_id=task_id,
+        original_image_path=filename,
+        threshold=threshold,
+        status="uploaded",
+        created_at=datetime.datetime.utcnow()
+    )
+    
+    db.add(task)
+    db.commit()
     
     print(f"Загружено изображение: {file.filename} -> {task_id}, порог: {threshold}")
     return {"task_id": task_id, "status": "uploaded"}
 
 @app.post("/process/{task_id}")
-async def process_image(task_id: str, background_tasks: BackgroundTasks):
-    conn = get_db_connection()
-    cursor = conn.execute("SELECT status FROM tasks WHERE task_id = ?", (task_id,))
-    task = cursor.fetchone()
-    conn.close()
+async def process_image(task_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    task = db.query(Task).filter(Task.task_id == task_id).first()
     
     if not task:
         raise HTTPException(404, "Задача не найдена")
     
-    if task[0] != "uploaded":
+    if task.status != "uploaded":
         raise HTTPException(400, "Задача уже обрабатывается или завершена")
     
     background_tasks.add_task(process_image_task, task_id)
     return {"status": "processing_started", "task_id": task_id}
 
 @app.get("/results/{task_id}")
-async def get_results(task_id: str):
-    conn = get_db_connection()
-    
-    cursor = conn.execute("SELECT status, original_image_path FROM tasks WHERE task_id = ?", (task_id,))
-    task = cursor.fetchone()
+async def get_results(task_id: str, db: Session = Depends(get_db)):
+    task = db.query(Task).filter(Task.task_id == task_id).first()
     
     if not task:
-        conn.close()
         raise HTTPException(404, "Задача не найдена")
     
-    status, original_filename = task
+    if task.status != "completed":
+        return {"status": task.status}
     
-    if status != "completed":
-        conn.close()
-        return {"status": status}
+    # Получаем результаты обработки
+    processing_results = db.query(ProcessingResult).filter(
+        ProcessingResult.task_id == task_id
+    ).all()
     
-    cursor = conn.execute('''
-        SELECT algorithm_type, processed_image_path, processing_time_ms, edges_detected_count 
-        FROM processing_results WHERE task_id = ?
-    ''', (task_id,))
-    results = cursor.fetchall()
-    
-    cursor = conn.execute('''
-        SELECT precision, recall, f1_score, accuracy 
-        FROM accuracy_metrics WHERE task_id = ?
-    ''', (task_id,))
-    metrics_data = cursor.fetchone()
-    conn.close()
+    # Получаем метрики
+    metrics = db.query(AccuracyMetrics).filter(
+        AccuracyMetrics.task_id == task_id
+    ).first()
     
     response = {
-        "status": status,
-        "original_image": f"/static/uploads/{original_filename}",
+        "status": task.status,
+        "original_image": f"/static/uploads/{task.original_image_path}",
+        "threshold": task.threshold,
+        "created_at": task.created_at.isoformat() if task.created_at else None,
         "results": [],
         "metrics": {}
     }
     
-    for algo_type, processed_filename, time_ms, edges_count in results:
+    for result in processing_results:
         response["results"].append({
-            "algorithm_type": algo_type,
-            "processed_image_path": f"/static/results/{processed_filename}",
-            "processing_time_ms": time_ms,
-            "edges_detected_count": edges_count
+            "algorithm_type": result.algorithm_type,
+            "processed_image_path": f"/static/results/{result.processed_image_path}",
+            "processing_time_ms": result.processing_time_ms,
+            "edges_detected_count": result.edges_detected_count
         })
     
-    if metrics_data:
-        precision, recall, f1_score, accuracy = metrics_data
+    if metrics:
         response["metrics"] = {
-            "precision": precision,
-            "recall": recall,
-            "f1_score": f1_score,
-            "accuracy": accuracy
+            "precision": metrics.precision,
+            "recall": metrics.recall,
+            "f1_score": metrics.f1_score,
+            "accuracy": metrics.accuracy
         }
     
     print(f"Возвращаем результаты для {task_id}")
@@ -252,17 +236,16 @@ async def get_result_file(filename: str):
     raise HTTPException(404, "Файл не найден")
 
 @app.get("/tasks")
-async def list_tasks():
-    conn = get_db_connection()
-    cursor = conn.execute("SELECT task_id, status, created_at FROM tasks ORDER BY created_at DESC")
-    tasks = cursor.fetchall()
-    conn.close()
+async def list_tasks(db: Session = Depends(get_db)):
+    tasks = db.query(Task).order_by(Task.created_at.desc()).all()
     
     return {"tasks": [
         {
-            "task_id": task[0],
-            "status": task[1],
-            "created_at": task[2]
+            "task_id": task.task_id,
+            "original_image": f"/static/uploads/{task.original_image_path}",
+            "threshold": task.threshold,
+            "status": task.status,
+            "created_at": task.created_at.isoformat() if task.created_at else None
         }
         for task in tasks
     ]}
