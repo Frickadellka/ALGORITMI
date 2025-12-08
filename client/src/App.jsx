@@ -336,8 +336,8 @@ export default function App() {
           </label>
           <input
             type="range"
-            min="10"
-            max="150"
+            min="1"
+            max="255"
             value={threshold}
             onChange={(e) => setThreshold(Number(e.target.value))}
             disabled={loading}
