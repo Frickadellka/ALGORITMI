@@ -1,4 +1,4 @@
-from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException
+from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException, Form
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -137,7 +137,7 @@ def process_image_task(task_id: str):
         conn.close()
 
 @app.post("/upload")
-async def upload_image(file: UploadFile = File(...), threshold: int = 70):
+async def upload_image(file: UploadFile = File(...), threshold: int = Form(70)):
     if not file.content_type.startswith('image/'):
         raise HTTPException(400, "Файл должен быть изображением")
     

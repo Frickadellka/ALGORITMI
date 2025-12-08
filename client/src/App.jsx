@@ -188,7 +188,7 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [tasks, setTasks] = useState([]);
-  const [threshold, setThreshold] = useState(70); // <-- НОВОЕ СОСТОЯНИЕ
+  const [threshold, setThreshold] = useState(70); 
   const fileInputRef = useRef(null);
 
   useEffect(() => {
